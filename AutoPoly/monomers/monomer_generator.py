@@ -554,19 +554,10 @@ class ChainBuilder:
             # Offset for new monomer atoms
             offset = chain_mol.GetNumAtoms()
 
-            # Add atoms from new monomer
-            for atom in new_mol.GetAtoms():
-                new_atom = Chem.Atom(atom.GetAtomicNum())
-                new_atom.SetFormalCharge(atom.GetFormalCharge())
-                new_atom.SetNumExplicitHs(atom.GetNumExplicitHs())
-                chain_mol.AddAtom(new_atom)
-
-            # Add bonds from new monomer
-            for bond in new_mol.GetBonds():
-                begin_idx = bond.GetBeginAtomIdx() + offset
-                end_idx = bond.GetEndAtomIdx() + offset
-                bond_type = bond.GetBondType()
-                chain_mol.AddBond(begin_idx, end_idx, bond_type)
+            # Append the whole monomer, preserving atom and bond properties
+            # (bond direction/stereo, chiral tags, etc.).  InsertMol appends
+            # atoms in index order and copies internal bonds.
+            chain_mol.InsertMol(new_mol)
 
             # Mark atoms that will form the inter-monomer bond
             chain_mol.GetAtomWithIdx(chain_neighbor_idx).SetAtomMapNum(map_counter)

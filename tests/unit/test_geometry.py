@@ -4,6 +4,7 @@ import json
 
 import numpy as np
 import pytest
+from rdkit import Chem
 
 from AutoPoly.core.exceptions import GenerationError, ValidationError
 from AutoPoly.pipeline.geometry import (
@@ -14,8 +15,13 @@ from AutoPoly.pipeline.geometry import (
 from AutoPoly.models.molecule import Molecule
 from AutoPoly.models.polymer import Polymer
 from AutoPoly.core.system import System
+from AutoPoly.monomers.monomer_generator import ChainBuilder
 
 PE_SEQUENCE = ["CC[*]", "[*]CC[*]", "[*]CC"]
+# Backbone-adjacent alkene with carbon stereo references: the two methyls
+# stay explicit after the dummies are deleted, so cis/trans remains defined.
+CIS_STEREO_MIDDLE = r"[*]CC(/C=C\C)C[*]"
+TRANS_STEREO_MIDDLE = r"[*]CC(/C=C/C)C[*]"
 ABA_SEQUENCE = [
     "CC[*]",
     "[*]CC[*]",
@@ -30,6 +36,35 @@ ABA_SEQUENCE = [
 def _det_config(**overrides):
     """Deterministic (non-MC) geometry config."""
     return GeometryConfig(use_mc_chain_growth=False, **overrides)
+
+
+def _middle_variants(data):
+    """Non-mirrored middle variants in a geometry.json data dict."""
+    return {
+        name: variant
+        for name, variant in data["variants"].items()
+        if variant["variant_type"] == "middle"
+        and variant["t1_variant_of"] is None
+    }
+
+
+def _internal_double_bond_stereo(chain_smiles, variant):
+    """Stereo of the double bond inside one serialized variant.
+
+    Variant atoms carry chain-level map numbers, so the bond can be located
+    in the mapped chain graph without duplicating the geometry pipeline.
+    """
+    chain = Chem.MolFromSmiles(chain_smiles)
+    variant_maps = {atom["map_num"] for atom in variant["atoms"]}
+    bonds = [
+        bond
+        for bond in chain.GetBonds()
+        if bond.GetBondType() == Chem.BondType.DOUBLE
+        and bond.GetBeginAtom().GetAtomMapNum() in variant_maps
+        and bond.GetEndAtom().GetAtomMapNum() in variant_maps
+    ]
+    assert len(bonds) == 1
+    return bonds[0].GetStereo()
 
 
 class TestLinearGeometry:
@@ -145,6 +180,91 @@ class TestLinearGeometry:
         for p in placements:
             # MC-grown monomers always carry a translation
             assert p["translation"] is not None
+
+
+class TestDoubleBondStereo:
+    """Regression: cis/trans stereo in non-first monomers must survive."""
+
+    def test_build_chain_keeps_cis_trans_stereo_after_first_monomer(self):
+        chain, markers = ChainBuilder(verbose=False).build_chain(
+            ["CC[*]", TRANS_STEREO_MIDDLE, CIS_STEREO_MIDDLE, "[*]CC"]
+        )
+
+        # Graph assembly is unchanged: 7 + 16 + 16 + 7 atoms in one chain.
+        assert markers == [(100, 101), (102, 103), (104, 105)]
+        assert chain.GetNumAtoms() == 46
+        assert chain.GetNumBonds() == 45
+        assert not any(atom.GetAtomicNum() == 0 for atom in chain.GetAtoms())
+
+        double_bonds = [
+            bond
+            for bond in chain.GetBonds()
+            if bond.GetBondType() == Chem.BondType.DOUBLE
+        ]
+        assert len(double_bonds) == 2
+        assert [bond.GetStereo() for bond in double_bonds] == [
+            Chem.BondStereo.STEREOE,
+            Chem.BondStereo.STEREOZ,
+        ]
+        # The methyl reference atoms survive dummy deletion, so the stereo
+        # assignment still has both explicit reference atoms.
+        for bond in double_bonds:
+            assert len(bond.GetStereoAtoms()) == 2
+
+    def test_mixed_cis_trans_middles_get_distinct_variants(self, tmp_path):
+        system = System(out=str(tmp_path / "out"))
+        poly = Polymer(
+            chain_num=1,
+            sequence=["CC[*]", CIS_STEREO_MIDDLE, TRANS_STEREO_MIDDLE, "[*]CC"],
+            tacticity="atactic",
+        )
+        result = GeometryBuilder(system, "cis_trans", _det_config()).build([poly])
+        data = result.data
+
+        middle = _middle_variants(data)
+        assert len(middle) == 2
+        for variant in middle.values():
+            assert len(variant["atoms"]) == 16
+            assert len(variant["bonds"]) == 15
+
+        chain_smiles = data["chain_graphs"]["model_0"]["smiles_mapped"]
+        stereo = {
+            name: _internal_double_bond_stereo(chain_smiles, variant)
+            for name, variant in middle.items()
+        }
+        positions = [
+            placement["variant"].replace("_T1", "")
+            for placement in data["chains"][0]["placements"]
+        ]
+        assert positions[1] != positions[2]
+        assert {positions[1], positions[2]} == set(middle)
+        assert stereo[positions[1]] == Chem.BondStereo.STEREOZ
+        assert stereo[positions[2]] == Chem.BondStereo.STEREOE
+
+    def test_identical_cis_middles_still_deduplicate(self, tmp_path):
+        system = System(out=str(tmp_path / "out"))
+        poly = Polymer(
+            chain_num=1,
+            sequence=["CC[*]", CIS_STEREO_MIDDLE, CIS_STEREO_MIDDLE, "[*]CC"],
+            tacticity="atactic",
+        )
+        result = GeometryBuilder(system, "cis_cis", _det_config()).build([poly])
+        data = result.data
+
+        middle = _middle_variants(data)
+        assert len(middle) == 1
+        name, variant = next(iter(middle.items()))
+        assert len(variant["atoms"]) == 16
+        assert len(variant["bonds"]) == 15
+
+        positions = [
+            placement["variant"].replace("_T1", "")
+            for placement in data["chains"][0]["placements"]
+        ]
+        assert positions[1] == positions[2] == name
+        assert _internal_double_bond_stereo(
+            data["chain_graphs"]["model_0"]["smiles_mapped"], variant
+        ) == Chem.BondStereo.STEREOZ
 
 
 class TestRingGeometry:
