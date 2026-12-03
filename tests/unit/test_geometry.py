@@ -1,10 +1,13 @@
 """Tests for GeometryBuilder (stage 1) and geometry.json."""
 
 import json
+import runpy
+from pathlib import Path
 
 import numpy as np
 import pytest
 from rdkit import Chem
+from rdkit.Chem import rdMolDescriptors
 
 from AutoPoly.core.exceptions import GenerationError, ValidationError
 from AutoPoly.pipeline.geometry import (
@@ -31,6 +34,13 @@ ABA_SEQUENCE = [
     "[*]CC[*]",
     "[*]CC",
 ]
+EXAMPLE_COMMODITY_POLYMERS = (
+    Path(__file__).resolve().parents[2]
+    / "examples"
+    / "example_commodity_polymers_10.py"
+)
+PIP_CHAIN_DOP = 20
+PIP_REFERENCE_SMILES = r"C/C(C)=C\C" * PIP_CHAIN_DOP
 
 
 def _det_config(**overrides):
@@ -65,6 +75,103 @@ def _internal_double_bond_stereo(chain_smiles, variant):
     ]
     assert len(bonds) == 1
     return bonds[0].GetStereo()
+
+
+def _example_pip_sequence(dop):
+    """Isoprene sequence exactly as examples/example_commodity_polymers_10.py
+    defines it, loaded from the script without running its ``__main__``."""
+    configs = runpy.run_path(str(EXAMPLE_COMMODITY_POLYMERS))["POLYMER_CONFIGS"]
+    config = configs["polyisoprene"]
+    return (
+        [config["first_smiles"]]
+        + [config["middle_smiles"]] * (dop - 2)
+        + [config["last_smiles"]]
+    )
+
+
+def _variant_double_bond_maps(chain_smiles, variant):
+    """Map-number pair of the double bond inside one serialized variant.
+
+    Bond orders are not serialized with the variant, so the mapped chain
+    graph supplies the bond type while map numbers join it to the variant.
+    """
+    chain = Chem.MolFromSmiles(chain_smiles)
+    variant_maps = {atom["map_num"] for atom in variant["atoms"]}
+    bonds = [
+        bond
+        for bond in chain.GetBonds()
+        if bond.GetBondType() == Chem.BondType.DOUBLE
+        and bond.GetBeginAtom().GetAtomMapNum() in variant_maps
+        and bond.GetEndAtom().GetAtomMapNum() in variant_maps
+    ]
+    assert len(bonds) == 1
+    return (
+        bonds[0].GetBeginAtom().GetAtomMapNum(),
+        bonds[0].GetEndAtom().GetAtomMapNum(),
+    )
+
+
+def _dihedral_deg(coords):
+    """Dihedral angle (degrees) of four atom positions."""
+    a, b, c, d = np.asarray(coords, dtype=float)
+    axis = c - b
+    axis /= np.linalg.norm(axis)
+    first = a - b
+    first -= np.dot(first, axis) * axis
+    second = d - c
+    second -= np.dot(second, axis) * axis
+    return float(np.degrees(np.arctan2(
+        np.dot(np.cross(axis, first), second), np.dot(first, second)
+    )))
+
+
+def _middle_backbone_dihedral(data):
+    """Dihedral across the middle variant's double bond, from its coordinates.
+
+    The connection-to-connection path in the variant graph marks the backbone
+    neighbors used as references. The angle comes from the embedded
+    coordinates, not from re-reading stereo labels out of ``smiles_mapped``.
+    """
+    variants = _middle_variants(data)
+    assert len(variants) == 1
+    variant = next(iter(variants.values()))
+    first_map, second_map = _variant_double_bond_maps(
+        data["chain_graphs"]["model_0"]["smiles_mapped"], variant
+    )
+
+    position_of = {atom["map_num"]: i for i, atom in enumerate(variant["atoms"])}
+    adjacency = {i: set() for i in range(len(variant["atoms"]))}
+    for begin, end in variant["bonds"]:
+        adjacency[begin].add(end)
+        adjacency[end].add(begin)
+
+    left = variant["connection_atoms"]["left"]
+    right = variant["connection_atoms"]["right"]
+    previous = {left: None}
+    queue = [left]
+    while queue:
+        node = queue.pop(0)
+        if node == right:
+            break
+        for neighbor in adjacency[node]:
+            if neighbor not in previous:
+                previous[neighbor] = node
+                queue.append(neighbor)
+    path = []
+    node = right
+    while node is not None:
+        path.append(node)
+        node = previous[node]
+    path.reverse()
+
+    first = position_of[first_map]
+    second = position_of[second_map]
+    if path.index(first) > path.index(second):
+        first, second = second, first
+    index = path.index(first)
+    assert path[index + 1] == second
+    coords = [variant["atoms"][i]["coords"] for i in path[index - 1:index + 3]]
+    return _dihedral_deg(coords)
 
 
 class TestLinearGeometry:
@@ -359,3 +466,61 @@ class TestGeometryErrors:
         )
         with pytest.raises(ValidationError, match="format_version"):
             GeometryBuilder.load(str(tmp_path))
+
+
+class TestPolyisopreneExample:
+    """The example's cis-1,4-PIP templates must keep identity and cis geometry."""
+
+    def test_chain_identity_matches_reference_smiles(self):
+        chain, _ = ChainBuilder(verbose=False).build_chain(
+            _example_pip_sequence(PIP_CHAIN_DOP)
+        )
+
+        assert chain.GetNumAtoms() == 262
+        assert rdMolDescriptors.CalcMolFormula(chain) == "C100H162"
+
+        double_bonds = [
+            bond
+            for bond in chain.GetBonds()
+            if bond.GetBondType() == Chem.BondType.DOUBLE
+        ]
+        assert len(double_bonds) == 20
+        # The first unit's double bond has two equivalent methyls, so RDKit
+        # records no E/Z for it; the other 19 must be cis.
+        assert double_bonds[0].GetStereo() == Chem.BondStereo.STEREONONE
+        assert all(
+            bond.GetStereo() == Chem.BondStereo.STEREOZ
+            for bond in double_bonds[1:]
+        )
+        assert not any(
+            bond.GetStereo() == Chem.BondStereo.STEREOE for bond in double_bonds
+        )
+
+        unlabelled = Chem.Mol(chain)
+        for atom in unlabelled.GetAtoms():
+            atom.SetAtomMapNum(0)
+        reference = Chem.AddHs(Chem.MolFromSmiles(PIP_REFERENCE_SMILES))
+        assert Chem.MolToSmiles(unlabelled) == Chem.MolToSmiles(reference)
+
+    def test_geometry_variants_and_cis_3d(self, tmp_path):
+        system = System(out=str(tmp_path / "out"))
+        poly = Polymer(
+            chain_num=1,
+            sequence=_example_pip_sequence(3),
+            tacticity="atactic",
+        )
+        result = GeometryBuilder(system, "pip", _det_config()).build([poly])
+        data = result.data
+
+        for variant_type, n_atoms in (("first", 14), ("middle", 13), ("last", 14)):
+            variants = [
+                variant
+                for variant in data["variants"].values()
+                if variant["variant_type"] == variant_type
+                and variant["t1_variant_of"] is None
+            ]
+            assert len(variants) == 1
+            assert len(variants[0]["atoms"]) == n_atoms
+
+        angle = _middle_backbone_dihedral(data)
+        assert abs(angle) < 180.0 - abs(angle)
