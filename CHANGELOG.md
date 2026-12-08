@@ -131,6 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OPLS-AA amide N-alkyl hydrogen typing** — hydrogens on sp3 carbons adjacent to amide, imide, urea, or carbamate nitrogen now use the existing OPLS-AA type 911 instead of falling back to the invalid element placeholder `@atom:h`. This restores polyurethane/urea segment typing without adding force-field parameters.
 - **GAFF and GAFF2 parameter-source separation** — the subsetting/fallback
   path formerly read `gaff2.lt` for both force fields. GAFF now reads
   `gaff.lt` and GAFF2 reads `gaff2.lt`, including the corresponding
